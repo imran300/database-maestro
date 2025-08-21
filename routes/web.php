@@ -3,6 +3,8 @@
 use Illuminate\Support\Facades\Route;
 use App\Http\Controllers\DatabaseController;
 
+use App\Http\Controllers\DatabasePerformanceController;
+
 Route::get('/', function () {
     return redirect()->route('database.index');
 });
@@ -27,5 +29,5 @@ Route::post('database/query', [DatabaseController::class, 'executeQuery'])->name
 Route::get('database/schema', [DatabaseController::class, 'showSchema'])->name('database.schema');
 Route::post('database/schema/get', [DatabaseController::class, 'getSchema'])->name('database.schema.get');
 Route::post('database/schema/table', [DatabaseController::class, 'getTableStructure'])->name('database.schema.table');
-Route::get('database/performance', [DatabaseController::class, 'showPerformance'])->name('database.performance');
+Route::get('database/performance', [DatabasePerformanceController::class, 'index'])->name('database.performance');
 Route::get('database/settings', [DatabaseController::class, 'showSettings'])->name('database.settings');

@@ -55,7 +55,7 @@
                             </div>
                             <div class="ml-4">
                                 <p class="text-sm font-medium text-gray-500 dark:text-gray-400">Response Time</p>
-                                <p class="text-2xl font-semibold text-gray-900 dark:text-white">2.3ms</p>
+                                <p class="text-2xl font-semibold text-gray-900 dark:text-white">{{ number_format($queryTime * 1000, 2) }}ms</p>
                             </div>
                         </div>
                     </div>
@@ -69,7 +69,13 @@
                             </div>
                             <div class="ml-4">
                                 <p class="text-sm font-medium text-gray-500 dark:text-gray-400">Active Connections</p>
-                                <p class="text-2xl font-semibold text-gray-900 dark:text-white">12</p>
+                                <p class="text-2xl font-semibold text-gray-900 dark:text-white">
+                                    @if($connectionUsage !== null)
+                                        {{ $connectionUsage }}
+                                    @else
+                                        N/A
+                                    @endif
+                                </p>
                             </div>
                         </div>
                     </div>
