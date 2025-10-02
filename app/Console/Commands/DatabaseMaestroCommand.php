@@ -13,6 +13,9 @@ class DatabaseMaestroCommand extends Command
     
     protected $description = 'Database Maestro - Connect to existing databases or create new ones';
 
+    // Holds temporary, in-session connection configs registered via discovery
+    private array $tempConnections = [];
+
     public function handle()
     {
         $action = $this->argument('action') ?: 'menu';
@@ -1846,8 +1849,8 @@ class DatabaseMaestroCommand extends Command
         ]);
 
         if ($choice === 'one-way') {
-            $source = $this->ask('Enter source database name');
-            $target = $this->ask('Enter target database name');
+            $source = $this->chooseConnectionName('Select source connection');
+            $target = $this->chooseConnectionName('Select target connection');
             
             if (!$source || !$target) {
                 $this->error('❌ Source and target database names are required.');
@@ -1860,8 +1863,8 @@ class DatabaseMaestroCommand extends Command
                 'to' => $target
             ];
         } else {
-            $db1 = $this->ask('Enter first database name');
-            $db2 = $this->ask('Enter second database name');
+            $db1 = $this->chooseConnectionName('Select first connection');
+            $db2 = $this->chooseConnectionName('Select second connection');
             
             if (!$db1 || !$db2) {
                 $this->error('❌ Both database names are required.');
@@ -1873,6 +1876,152 @@ class DatabaseMaestroCommand extends Command
                 'from' => $db1,
                 'to' => $db2
             ];
+        }
+    }
+
+    private function chooseConnectionName(string $prompt)
+    {
+        $connections = \App\Models\DatabaseConnection::all();
+        if ($connections->isEmpty()) {
+            $this->error('No saved connections found. Create one first.');
+            return null;
+        }
+
+        // Use names as choices and include discovery flow.
+        $names = $connections->pluck('name')->all();
+        $discoverLabel = '[Discover databases…]';
+        $choice = $this->choice($prompt, array_merge($names, [$discoverLabel]));
+
+        if ($choice !== $discoverLabel) {
+            return $choice;
+        }
+
+        // Discovery flow: pick a base connection (server credentials) then list databases
+        $base = $this->chooseBaseConnectionForDiscovery($connections);
+        if (!$base) {
+            return null;
+        }
+
+        $databases = $this->listAvailableDatabases($base);
+        if (empty($databases)) {
+            $this->error('No databases found or unable to list databases.');
+            return null;
+        }
+
+        // Optional: filter system DBs for MySQL
+        if ($base->type === 'mysql') {
+            $databases = array_values(array_filter($databases, function ($db) {
+                return !in_array($db, ['information_schema', 'mysql', 'performance_schema', 'sys']);
+            }));
+        }
+
+        $dbName = $this->choice('Select database', $databases);
+        if (!$dbName) return null;
+
+        // Register a temporary connection config under a synthetic key
+        $label = sprintf('%s@%s:%s', $base->username ?: 'user', $base->host ?: 'localhost', $dbName);
+        $config = [
+            'driver' => $base->type,
+            'host' => $base->host,
+            'port' => $base->port,
+            'database' => $dbName,
+            'username' => $base->username,
+            'password' => $base->password,
+            'charset' => 'utf8mb4',
+            'collation' => 'utf8mb4_unicode_ci',
+            'prefix' => '',
+            'strict' => true,
+            'engine' => null,
+        ];
+
+        $this->tempConnections[$label] = $config;
+        $this->info("Using discovered database '{$dbName}' with temporary connection: {$label}");
+        return $label;
+    }
+
+    private function chooseBaseConnectionForDiscovery($connections)
+    {
+        // Exclude sqlite (no server-side listing)
+        $serverConnections = $connections->filter(function ($c) {
+            return $c->type !== 'sqlite';
+        });
+
+        if ($serverConnections->isEmpty()) {
+            $this->error('No suitable server connections (non-SQLite) found for discovery.');
+            return null;
+        }
+
+        $map = [];
+        foreach ($serverConnections as $c) {
+            $label = sprintf('%s (%s:%s/%s)', $c->name, $c->host ?: 'localhost', $c->port ?: '-', $c->database);
+            $map[$label] = $c->id;
+        }
+        $selected = $this->choice('Select base connection (server credentials)', array_keys($map));
+        return \App\Models\DatabaseConnection::find($map[$selected] ?? null);
+    }
+
+    private function listAvailableDatabases($connection)
+    {
+        try {
+            switch ($connection->type) {
+                case 'mysql':
+                    $cfg = [
+                        'driver' => 'mysql',
+                        'host' => $connection->host,
+                        'port' => $connection->port,
+                        // Use information_schema as a safe default to establish a connection
+                        // while listing databases.
+                        'database' => 'information_schema',
+                        'username' => $connection->username,
+                        'password' => $connection->password,
+                        'charset' => 'utf8mb4',
+                        'collation' => 'utf8mb4_unicode_ci',
+                        'prefix' => '',
+                        'strict' => true,
+                    ];
+                    DB::purge('db_list_conn');
+                    config(['database.connections.db_list_conn' => $cfg]);
+                    $db = DB::connection('db_list_conn');
+                    $rows = $db->select('SHOW DATABASES');
+                    return array_map(function ($row) {
+                        return array_values((array) $row)[0];
+                    }, $rows);
+                case 'postgresql':
+                    $cfg = [
+                        'driver' => 'pgsql',
+                        'host' => $connection->host,
+                        'port' => $connection->port,
+                        'username' => $connection->username,
+                        'password' => $connection->password,
+                        'database' => 'postgres',
+                    ];
+                    DB::purge('db_list_conn');
+                    config(['database.connections.db_list_conn' => $cfg]);
+                    $db = DB::connection('db_list_conn');
+                    $rows = $db->select("SELECT datname FROM pg_database WHERE datistemplate = false ORDER BY datname");
+                    return array_map(function ($row) { return $row->datname; }, $rows);
+                case 'sqlsrv':
+                    $cfg = [
+                        'driver' => 'sqlsrv',
+                        'host' => $connection->host,
+                        'port' => $connection->port,
+                        'username' => $connection->username,
+                        'password' => $connection->password,
+                        'database' => 'master',
+                    ];
+                    DB::purge('db_list_conn');
+                    config(['database.connections.db_list_conn' => $cfg]);
+                    $db = DB::connection('db_list_conn');
+                    $rows = $db->select('SELECT name FROM sys.databases ORDER BY name');
+                    return array_map(function ($row) { return $row->name; }, $rows);
+                case 'sqlite':
+                default:
+                    $this->warn('Database discovery is not supported for this driver.');
+                    return [];
+            }
+        } catch (\Exception $e) {
+            $this->error('Failed to list databases: ' . $e->getMessage());
+            return [];
         }
     }
 
@@ -1926,8 +2075,8 @@ class DatabaseMaestroCommand extends Command
         $this->info('🔄 Comparing Database Schemas');
         $this->newLine();
 
-        $sourceConnection = $this->ask('Enter source database name');
-        $targetConnection = $this->ask('Enter target database name');
+        $sourceConnection = $this->chooseConnectionName('Select source connection');
+        $targetConnection = $this->chooseConnectionName('Select target connection');
 
         if (!$sourceConnection || !$targetConnection) {
             $this->error('❌ Source and target database names are required for schema comparison.');
@@ -1946,8 +2095,8 @@ class DatabaseMaestroCommand extends Command
                 return;
             }
 
-            $this->line("Source: {$sourceConnection} ({$sourceConfig['database']})");
-            $this->line("Target: {$targetConnection} ({$targetConfig['database']})");
+            $this->line("Source: {$sourceConnection} (" . ($sourceConfig['database'] ?? 'N/A') . ")");
+            $this->line("Target: {$targetConnection} (" . ($targetConfig['database'] ?? 'N/A') . ")");
             $this->newLine();
 
             $sourceDb = $this->connectToDatabase($sourceConfig);
@@ -1969,10 +2118,11 @@ class DatabaseMaestroCommand extends Command
             $this->info("Target Only Tables: " . count($targetOnlyTables));
             $this->newLine();
 
-            if ($this->confirm('Would you like to see detailed schema differences?')) {
+            $showDetailedDifferences = $this->confirm('Would you like to see detailed schema differences?');
+            if ($showDetailedDifferences) {
                 $this->newLine();
                 foreach ($commonTables as $table) {
-                    $this->compareTableSchemas($sourceDb, $targetDb, $table, $sourceConfig['driver'], $targetConfig['driver']);
+                    $this->compareTableSchemas($sourceDb, $targetDb, $table, $sourceConfig['driver'], $targetConfig['driver'], $showDetailedDifferences);
                 }
                 foreach ($sourceOnlyTables as $table) {
                     $this->showTableStructureForSchema($sourceDb, $table, $sourceConfig['driver']);
@@ -1995,8 +2145,8 @@ class DatabaseMaestroCommand extends Command
         $this->info('📊 Comparing Database Data');
         $this->newLine();
 
-        $sourceConnection = $this->ask('Enter source database name');
-        $targetConnection = $this->ask('Enter target database name');
+        $sourceConnection = $this->chooseConnectionName('Select source connection');
+        $targetConnection = $this->chooseConnectionName('Select target connection');
 
         if (!$sourceConnection || !$targetConnection) {
             $this->error('❌ Source and target database names are required for data comparison.');
@@ -2015,8 +2165,8 @@ class DatabaseMaestroCommand extends Command
                 return;
             }
 
-            $this->line("Source: {$sourceConnection} ({$sourceConfig['database']})");
-            $this->line("Target: {$targetConnection} ({$targetConfig['database']})");
+            $this->line("Source: {$sourceConnection} (" . ($sourceConfig['database'] ?? 'N/A') . ")");
+            $this->line("Target: {$targetConnection} (" . ($targetConfig['database'] ?? 'N/A') . ")");
             $this->newLine();
 
             $sourceDb = $this->connectToDatabase($sourceConfig);
@@ -2064,8 +2214,8 @@ class DatabaseMaestroCommand extends Command
         $this->info('🎯 Comparing Specific Tables');
         $this->newLine();
 
-        $sourceConnection = $this->ask('Enter source database name');
-        $targetConnection = $this->ask('Enter target database name');
+        $sourceConnection = $this->chooseConnectionName('Select source connection');
+        $targetConnection = $this->chooseConnectionName('Select target connection');
 
         if (!$sourceConnection || !$targetConnection) {
             $this->error('❌ Source and target database names are required for specific table comparison.');
@@ -2087,14 +2237,14 @@ class DatabaseMaestroCommand extends Command
                 return;
             }
 
-            $this->line("Source: {$sourceConnection} ({$sourceConfig['database']})");
-            $this->line("Target: {$targetConnection} ({$targetConfig['database']})");
+            $this->line("Source: {$sourceConnection} (" . ($sourceConfig['database'] ?? 'N/A') . ")");
+            $this->line("Target: {$targetConnection} (" . ($targetConfig['database'] ?? 'N/A') . ")");
             $this->newLine();
 
             $sourceDb = $this->connectToDatabase($sourceConfig);
             $targetDb = $this->connectToDatabase($targetConfig);
 
-            $this->compareTableSchemas($sourceDb, $targetDb, $table, $sourceConfig['driver'], $targetConfig['driver']);
+            $this->compareTableSchemas($sourceDb, $targetDb, $table, $sourceConfig['driver'], $targetConfig['driver'], true);
             $this->compareTableData($sourceDb, $targetDb, $table, $sourceConfig['driver'], $targetConfig['driver']);
 
             $this->info("✅ Specific table comparison for '{$table}' completed!");
@@ -2156,6 +2306,10 @@ class DatabaseMaestroCommand extends Command
 
     private function getConnectionConfigByName($name)
     {
+        // First check temporary (discovered) connections for this session
+        if (isset($this->tempConnections[$name])) {
+            return $this->tempConnections[$name];
+        }
         $connection = DatabaseConnection::where('name', $name)->first();
         if (!$connection) {
             return null;
@@ -2176,7 +2330,7 @@ class DatabaseMaestroCommand extends Command
         }
     }
 
-    private function compareTableSchemas($sourceDb, $targetDb, $table, $sourceType, $targetType)
+    private function compareTableSchemas($sourceDb, $targetDb, $table, $sourceType, $targetType, $showDetailedDifferences = true)
     {
         $this->info("Comparing schema for table: {$table}");
         $this->newLine();
@@ -2201,7 +2355,7 @@ class DatabaseMaestroCommand extends Command
             $this->info("Target Only Columns: " . count($targetOnlyColumns));
             $this->newLine();
 
-            if ($this->confirm('Would you like to see detailed column differences?')) {
+            if ($showDetailedDifferences) {
                 $this->newLine();
                 foreach ($commonColumns as $column) {
                     $this->compareColumnSchema($sourceDb, $targetDb, $table, $column, $sourceType, $targetType);
@@ -2487,7 +2641,7 @@ class DatabaseMaestroCommand extends Command
         $this->table(['Setting', 'Value'], [
             ['Connection Name', $connection->name],
             ['Database Type', strtoupper($connection->type)],
-            ['Database Name', $config['database']],
+            ['Database Name', $config['database'] ?? 'N/A'],
             ['Host', $config['host'] ?? 'N/A'],
             ['Port', $config['port'] ?? 'N/A'],
             ['Username', $config['username'] ?? 'N/A'],
